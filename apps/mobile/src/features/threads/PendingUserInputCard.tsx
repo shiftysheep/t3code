@@ -1,4 +1,6 @@
 import { Button } from "../../components/ui/Button";
+import { questionAttachmentDraftKey } from "../../state/question-attachments";
+import { useGlobalVoiceInput } from "../voice-input/VoiceInputProvider";
 import { QuestionAttachments } from "./QuestionAttachments";
 import type { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
 import type { ThreadUserInputQuestion } from "@t3tools/client-runtime/state/thread-requests";
@@ -137,6 +139,17 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
   const canRespond = props.pendingUserInput.responseCapability !== "not_resumable";
   const isResponding = props.respondingUserInputId === props.pendingUserInput.requestId;
   const responseDisabled = !canRespond || isResponding;
+  const { ownerKey, isBusy } = useGlobalVoiceInput();
+  const draftKey = (questionId: string) =>
+    questionAttachmentDraftKey(
+      props.environmentId,
+      props.threadId,
+      props.pendingUserInput.requestId,
+      questionId,
+    );
+  const dictating = isBusy
+    ? props.pendingUserInput.questions.find((question) => draftKey(question.id) === ownerKey)
+    : undefined;
   const setDirection = markdownProseDirection(
     props.pendingUserInput.questions
       .flatMap((question) => [
@@ -257,6 +270,8 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
         ) : null}
         {props.pendingUserInput.questions.map((question) => {
           const draft = props.drafts[question.id];
+          const key = draftKey(question.id);
+          const optionsDisabled = responseDisabled || dictating === question;
           return (
             <View key={question.id} className="gap-2 pt-1">
               <QuestionText
@@ -294,11 +309,11 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
                     >
                       <Pressable
                         accessibilityRole={question.multiSelect ? "checkbox" : "radio"}
-                        accessibilityState={{ checked: selected, disabled: responseDisabled }}
-                        disabled={responseDisabled}
+                        accessibilityState={{ checked: selected, disabled: optionsDisabled }}
+                        disabled={optionsDisabled}
                         className={cn(
                           "min-h-14 flex-row items-center gap-3 px-4 py-3 active:bg-subtle",
-                          responseDisabled && "opacity-45",
+                          optionsDisabled && "opacity-45",
                         )}
                         onPress={() =>
                           props.onSelectOption(
@@ -359,7 +374,8 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
               </ListSection>
               {question.allowCustomAnswer !== false ? (
                 <QuestionAttachments
-                  key={`${props.pendingUserInput.requestId}:${question.id}`}
+                  key={key}
+                  draftKey={key}
                   requestId={props.pendingUserInput.requestId}
                   question={question}
                   questions={props.pendingUserInput.questions}
@@ -378,6 +394,7 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
       <View className="flex-row items-center gap-3">
         <ControlPill
           accessibilityLabel={gt`Collapse user input`}
+          disabled={!!dictating}
           icon="chevron.down"
           onPress={props.onToggleCollapsed}
         />
@@ -386,7 +403,9 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
             label={gt`Submit answers`}
             fullWidth
             tone={props.answers ? "primary" : "secondary"}
-            disabled={!props.canOperateThread || responseDisabled || props.answers === null}
+            disabled={
+              !props.canOperateThread || responseDisabled || !!dictating || props.answers === null
+            }
             onPress={() => void props.onSubmit()}
           />
         </View>
@@ -396,7 +415,7 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
         <Button
           label={gt`Dismiss without answering`}
           tone="text"
-          disabled={isResponding}
+          disabled={isResponding || !!dictating}
           onPress={() => void props.onDismiss()}
         />
       ) : null}
