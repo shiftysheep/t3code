@@ -2,10 +2,12 @@ import type { ProviderInstanceId } from "@t3tools/contracts";
 import type { ProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
-import * as Scope from "effect/Scope";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
+import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
 import { fileInstallingMarker } from "./providerMaintenanceCommandCoordinator.ts";
@@ -59,6 +61,19 @@ export class ProviderInstallationGate extends Context.Service<
       effect: Effect.Effect<A, E, R>,
       installation?: LocatedInstallation | null,
     ) => Effect.Effect<A, E, R>;
+    /**
+     * Like `update`, but returns `Option.none()` and releases the gate if in-flight work or open
+     * sessions do not finish within `drainTimeout`. Once draining succeeds, `effect` runs without
+     * a timeout.
+     */
+    readonly tryUpdate: <A, E, R>(
+      instanceIds: ReadonlyArray<ProviderInstanceId>,
+      effect: Effect.Effect<A, E, R>,
+      options: {
+        readonly installation?: LocatedInstallation | null;
+        readonly drainTimeout: Duration.Input;
+      },
+    ) => Effect.Effect<Option.Option<A>, E, R>;
     /** Names the installation an instance runs, so `execute` can wait for another server's update. */
     readonly setInstallationResolver: (
       resolve: (instanceId: ProviderInstanceId) => Effect.Effect<Installation | null>,
@@ -150,6 +165,18 @@ export const make = (marker: InstallingMarker) => {
     );
   });
 
+  const acquireAndDrain = Effect.fn("ProviderInstallationGate.acquireAndDrain")(function* (
+    instanceGates: ReadonlyArray<InstanceGate>,
+  ) {
+    for (const gate of instanceGates) yield* gate.turnstile.takeScoped(1);
+    for (const gate of instanceGates) yield* gate.room.takeScoped(ROOM_PERMITS);
+    // No launch can register another session while all rooms are held. Wake every idle
+    // check before waiting, so a busy session doesn't delay teardown of its siblings.
+    const sessions = instanceGates.flatMap((gate) => [...gate.sessions]);
+    for (const session of sessions) yield* Deferred.succeed(session.requestIdleRelease, undefined);
+    for (const session of sessions) yield* Deferred.await(session.closed);
+  });
+
   const update = Effect.fn("ProviderInstallationGate.update")(function* <A, E, R>(
     instanceIds: ReadonlyArray<ProviderInstanceId>,
     effect: Effect.Effect<A, E, R>,
@@ -157,26 +184,34 @@ export const make = (marker: InstallingMarker) => {
   ) {
     // A stable order keeps two updates that share instances from deadlocking.
     const instanceGates = yield* Effect.forEach(Array.from(new Set(instanceIds)).sort(), gateFor);
-    // Marked only once this server's own work has drained, so other servers wait for the install
-    // alone.
-    const marked = installation
-      ? Effect.scoped(Effect.andThen(marker.hold(installation), effect))
-      : effect;
-    // No launch can register another session while all rooms are held. Wake every idle
-    // check before waiting, so a busy session doesn't delay teardown of its siblings.
-    const drainSessions = Effect.gen(function* () {
-      const sessions = instanceGates.flatMap((gate) => [...gate.sessions]);
-      for (const session of sessions)
-        yield* Deferred.succeed(session.requestIdleRelease, undefined);
-      for (const session of sessions) yield* Deferred.await(session.closed);
-    });
-    const drained = instanceGates.reduceRight(
-      (inner, gate) => gate.room.withPermits(ROOM_PERMITS)(inner),
-      Effect.andThen(drainSessions, marked),
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* acquireAndDrain(instanceGates);
+        if (installation) yield* marker.hold(installation);
+        return yield* effect;
+      }),
     );
-    return yield* instanceGates.reduceRight(
-      (inner, gate) => gate.turnstile.withPermits(1)(inner),
-      drained,
+  });
+
+  const tryUpdate = Effect.fn("ProviderInstallationGate.tryUpdate")(function* <A, E, R>(
+    instanceIds: ReadonlyArray<ProviderInstanceId>,
+    effect: Effect.Effect<A, E, R>,
+    options: {
+      readonly installation?: LocatedInstallation | null;
+      readonly drainTimeout: Duration.Input;
+    },
+  ) {
+    // A stable order keeps two updates that share instances from deadlocking.
+    const instanceGates = yield* Effect.forEach(Array.from(new Set(instanceIds)).sort(), gateFor);
+    return yield* Effect.scoped(
+      Effect.gen(function* () {
+        const drained = yield* acquireAndDrain(instanceGates).pipe(
+          Effect.timeoutOption(options.drainTimeout),
+        );
+        if (Option.isNone(drained)) return Option.none<A>();
+        if (options.installation) yield* marker.hold(options.installation);
+        return Option.some(yield* effect);
+      }),
     );
   });
 
@@ -187,7 +222,7 @@ export const make = (marker: InstallingMarker) => {
       resolveInstallation = resolve;
     });
 
-  return ProviderInstallationGate.of({ execute, update, setInstallationResolver });
+  return ProviderInstallationGate.of({ execute, update, tryUpdate, setInstallationResolver });
 };
 
 export const layer = Layer.sync(ProviderInstallationGate, () => make(fileInstallingMarker()));

@@ -18,6 +18,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
@@ -50,6 +51,10 @@ const UPDATE_PROGRESS_INTERVAL = Duration.seconds(1);
 const UPDATE_PROGRESS_MAX_LENGTH = 200;
 // An installer may write for minutes without a line ending; only its tail matters.
 const UPDATE_PARTIAL_LINE_MAX_LENGTH = 4_096;
+// Bound how long an update holds the installation gate waiting for busy sessions to close.
+const UPDATE_DRAIN_TIMEOUT = Duration.seconds(5);
+const UPDATE_BUSY_MESSAGE =
+  "Active turns or a running server are using this provider. Finish or stop them, then try updating again.";
 
 export interface ProviderMaintenanceCommandResult {
   readonly stdout: string;
@@ -74,6 +79,8 @@ export interface ProviderMaintenanceRunnerShape {
           readonly canStart?:
             | ((candidateVersion: string | null) => Effect.Effect<boolean>)
             | undefined;
+          /** When true, a busy-session drain timeout silently drops the update instead of failing. */
+          readonly dropIfBusy?: boolean | undefined;
         },
   ) => Effect.Effect<ServerProviderUpdatedPayload, ServerProviderUpdateError>;
 }
@@ -512,6 +519,7 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
         : (target.instanceId ?? defaultInstanceIdForDriver(provider));
     const targetVersion = typeof target === "string" ? undefined : target.targetVersion;
     const canStart = typeof target === "string" ? undefined : target.canStart;
+    const dropIfBusy = typeof target === "string" ? false : target.dropIfBusy === true;
     const capabilities = yield* providerRegistry.getProviderMaintenanceCapabilitiesForInstance(
       instanceId,
       provider,
@@ -723,59 +731,75 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
                     instancesSharingInstallation(instanceId, provider, lockKey, fresh.installPath),
                   ),
                   Effect.flatMap((sharingInstances) =>
-                    installationGate.update(
-                      sharingInstances,
-                      Effect.gen(function* () {
-                        // The drain can take minutes; recheck ownership before running the command.
-                        const current =
-                          yield* providerRegistry.getProviderMaintenanceCapabilitiesForInstance(
-                            instanceId,
-                            provider,
-                            { fresh: true },
-                          );
-                        if (
-                          updateLockKey(current) !== lockKey ||
-                          installationTargetKey(provider, current) !==
-                            installationTargetKey(provider, fresh)
-                        ) {
-                          postDrainFailure =
-                            "Provider installation changed. Refresh and try again.";
-                          return MANAGED_UPDATE_SUCCEEDED;
-                        }
-                        if (
-                          targetVersion === undefined &&
-                          fresh.requireVerifiedLatestVersion === true
-                        ) {
-                          yield* setRunningMessage("Checking for the latest version");
-                          const rechecked = yield* resolveCandidate;
-                          if (rechecked.unverifiedLatest) {
+                    installationGate
+                      .tryUpdate(
+                        sharingInstances,
+                        Effect.gen(function* () {
+                          // Recheck ownership after draining in case the executable changed.
+                          const current =
+                            yield* providerRegistry.getProviderMaintenanceCapabilitiesForInstance(
+                              instanceId,
+                              provider,
+                              { fresh: true },
+                            );
+                          if (
+                            updateLockKey(current) !== lockKey ||
+                            installationTargetKey(provider, current) !==
+                              installationTargetKey(provider, fresh)
+                          ) {
                             postDrainFailure =
-                              "Could not verify the latest provider version. Check the network connection and try again.";
+                              "Provider installation changed. Refresh and try again.";
                             return MANAGED_UPDATE_SUCCEEDED;
                           }
                           if (
-                            rechecked.advisory?.status === "broken" ||
-                            rechecked.advisory?.status === "unsupported"
+                            targetVersion === undefined &&
+                            fresh.requireVerifiedLatestVersion === true
                           ) {
-                            postDrainFailure =
-                              "The latest provider version is incompatible with this T3 Code release. Review provider settings.";
+                            yield* setRunningMessage("Checking for the latest version");
+                            const rechecked = yield* resolveCandidate;
+                            if (rechecked.unverifiedLatest) {
+                              postDrainFailure =
+                                "Could not verify the latest provider version. Check the network connection and try again.";
+                              return MANAGED_UPDATE_SUCCEEDED;
+                            }
+                            if (
+                              rechecked.advisory?.status === "broken" ||
+                              rechecked.advisory?.status === "unsupported"
+                            ) {
+                              postDrainFailure =
+                                "The latest provider version is incompatible with this T3 Code release. Review provider settings.";
+                              return MANAGED_UPDATE_SUCCEEDED;
+                            }
+                          }
+                          // The latest release can change while the drain runs.
+                          if (
+                            canStart &&
+                            !(yield* canStart((yield* resolveCandidate).candidateVersion))
+                          ) {
+                            drainedOut = true;
                             return MANAGED_UPDATE_SUCCEEDED;
                           }
-                        }
-                        // The latest release can change while the drain runs.
-                        if (
-                          canStart &&
-                          !(yield* canStart((yield* resolveCandidate).candidateVersion))
-                        ) {
-                          drainedOut = true;
-                          return MANAGED_UPDATE_SUCCEEDED;
-                        }
-                        yield* providerRegistry.prepareUpdate(sharingInstances);
-                        yield* setRunningMessage(`Running ${describeCommand(command)}`);
-                        return yield* runMaintenanceCommand(command, setRunningMessage);
-                      }),
-                      ProviderInstallationGate.installingIdentity(fresh),
-                    ),
+                          yield* providerRegistry.prepareUpdate(sharingInstances);
+                          yield* setRunningMessage(`Running ${describeCommand(command)}`);
+                          return yield* runMaintenanceCommand(command, setRunningMessage);
+                        }),
+                        {
+                          installation: ProviderInstallationGate.installingIdentity(fresh),
+                          drainTimeout: UPDATE_DRAIN_TIMEOUT,
+                        },
+                      )
+                      .pipe(
+                        Effect.map(
+                          Option.getOrElse(() => {
+                            if (dropIfBusy) {
+                              drainedOut = true;
+                            } else {
+                              postDrainFailure = UPDATE_BUSY_MESSAGE;
+                            }
+                            return MANAGED_UPDATE_SUCCEEDED;
+                          }),
+                        ),
+                      ),
                   ),
                 )
               : // A managed install lands beside the runtime that open sessions hold, so nothing drains.
